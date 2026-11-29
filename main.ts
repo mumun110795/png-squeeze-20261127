@@ -797,7 +797,7 @@ class Matcher {
   fLen = new Int32Array(300);
   fDist = new Int32Array(300);
   chainMax = 96;
-  goodTried = 8;
+  goodTried = 4;
   private data: Uint8Array;
   constructor(data: Uint8Array) {
     this.data = data;
@@ -890,22 +890,34 @@ interface MatchCache {
 function buildMatchCache(data: Uint8Array, matcher: Matcher): MatchCache {
   const n = data.length;
   const off = new Uint32Array(n + 1);
-  const lens: number[] = [];
-  const dists: number[] = [];
+  let cap = Math.max(1024, n * 2);
+  let lens = new Uint16Array(cap);
+  let dists = new Uint16Array(cap);
+  let used = 0;
   matcher.reset();
   for (let i = 0; i < n; i++) {
-    off[i] = lens.length;
+    off[i] = used;
     if (i + 3 <= n) {
       const cnt = matcher.frontier(i);
+      if (used + cnt > cap) {
+        while (used + cnt > cap) cap *= 2;
+        const nl = new Uint16Array(cap);
+        nl.set(lens.subarray(0, used));
+        lens = nl;
+        const nd = new Uint16Array(cap);
+        nd.set(dists.subarray(0, used));
+        dists = nd;
+      }
       for (let k = 0; k < cnt; k++) {
-        lens.push(matcher.fLen[k]);
-        dists.push(matcher.fDist[k]);
+        lens[used] = matcher.fLen[k];
+        dists[used] = matcher.fDist[k];
+        used++;
       }
     }
     matcher.insert(i);
   }
-  off[n] = lens.length;
-  return { off, len: Uint16Array.from(lens), dist: Uint16Array.from(dists) };
+  off[n] = used;
+  return { off, len: lens.slice(0, used), dist: dists.slice(0, used) };
 }
 
 /** Greedy parse over the cached frontiers, used only to gather the first symbol statistics. */
@@ -982,9 +994,12 @@ function optimalTokens(data: Uint8Array, cache: MatchCache, model: CostModel): T
       const lenK = cLen[k];
       const base = ci + distCost[cDist[k]];
       const ends = ENDS_BELOW[lenK];
-      for (let q = 0; q < ends.length; q++) {
+      const endCap = 12;
+      let q0 = 0;
+      while (q0 < ends.length && ends[q0] <= prevL) q0++;
+      q0 = Math.max(q0, ends.length - endCap);
+      for (let q = q0; q < ends.length; q++) {
         const L = ends[q];
-        if (L <= prevL) continue;
         const c = base + lenCost[L];
         if (c < cost[i + L]) {
           cost[i + L] = c;
@@ -1379,6 +1394,18 @@ function planBlocks(data: Uint8Array, tokens: Tokens): { blocks: BlockPlan[]; bi
   return { blocks, bits: dp[K] };
 }
 
+/** The exact bit count of a parse's best single-block stream (dynamic or fixed), without writing it. */
+function singleBlockBits(data: Uint8Array, tokens: Tokens): number {
+  const { litFreq, distFreq } = tokenFrequencies(data, tokens);
+  const litLen = limitedLengths(litFreq, 15);
+  const distLen = limitedLengths(distFreq, 15);
+  if (distFreq.every((f) => f === 0)) distLen[0] = 1;
+  const header = dynamicHeader(litLen, distLen);
+  const dynBits = header.bits + parseBitsFull(data, tokens, litLen, distLen);
+  const fixBits = 3 + parseBitsFull(data, tokens, FIXED_LIT_LEN, FIXED_DIST_LEN);
+  return Math.min(dynBits, fixBits);
+}
+
 /** The single-block stream of a parse under its own best (dynamic or fixed) table. */
 function singleBlockStream(data: Uint8Array, tokens: Tokens): { stream: Uint8Array; bits: number } {
   const { litFreq, distFreq } = tokenFrequencies(data, tokens);
@@ -1407,22 +1434,27 @@ function deflateOptimal(data: Uint8Array, screenSize = Infinity): Uint8Array {
     matcher.goodTried = 16;
   }
   const cache = buildMatchCache(data, matcher);
-  const maxEval = data.length <= 400_000 ? 5 : data.length <= 1_500_000 ? 4 : 4;
+  const maxEval = 4;
   let tokens = greedyTokens(data, cache);
-  let best: { stream: Uint8Array } | null = null;
+  // The search compares exact bit counts; the winning stream is written only once, at the end.
+  let bestBits = Infinity;
+  let bestMake: (() => Uint8Array) | null = null;
   let bestTokens: Tokens | null = null;
-  for (let iter = 0; iter < maxEval; iter++) {
-    const { stream } = singleBlockStream(data, tokens);
-    if (best === null || stream.length < best.stream.length) {
-      best = { stream };
-      bestTokens = tokens;
+  const consider = (bits: number, make: () => Uint8Array, tk: Tokens): void => {
+    if (bits < bestBits) {
+      bestBits = bits;
+      bestMake = make;
+      bestTokens = tk;
     }
+  };
+  for (let iter = 0; iter < maxEval; iter++) {
+    const tk = tokens;
+    consider(singleBlockBits(data, tk), () => singleBlockStream(data, tk).stream, tk);
     if (iter === maxEval - 1) break;
     tokens = optimalTokens(data, cache, modelOf(data, tokens));
   }
-  if (best !== null && bestTokens !== null && data.length > 100_000) {
-    const emitPlanned = (tk: Tokens, plan: ReturnType<typeof planBlocks>): Uint8Array | null => {
-      if (plan.blocks.length <= 1) return null;
+  if (bestMake !== null && bestTokens !== null && data.length > 100_000) {
+    const emitPlanned = (tk: Tokens, plan: ReturnType<typeof planBlocks>): Uint8Array => {
       const w = new BitWriter();
       plan.blocks.forEach((b, idx) =>
         writeBlockBits(w, data, tk, b.from, b.to, b.litLen, b.distLen, b.header, idx === plan.blocks.length - 1 ? 1 : 0),
@@ -1431,28 +1463,29 @@ function deflateOptimal(data: Uint8Array, screenSize = Infinity): Uint8Array {
     };
     // One plan per distinct token set, carried through the segment phase (planning is the expensive part).
     let plan = planBlocks(data, bestTokens);
-    const s0 = emitPlanned(bestTokens, plan);
-    if (s0 !== null && s0.length < best.stream.length) best = { stream: s0 };
+    if (plan.blocks.length > 1) {
+      const tk = bestTokens;
+      const pl = plan;
+      consider(pl.bits, () => emitPlanned(tk, pl), tk);
+    }
     // Segment-aware re-parse: price each block region by its own statistics, parse again, re-plan.
     let segTokens: Tokens = bestTokens;
-    for (let r = 0; r < 2; r++) {
+    const segRounds = 2;
+    for (let r = 0; r < segRounds; r++) {
       if (plan.blocks.length <= 1) break;
-      const beforeRound = best.stream.length;
+      const beforeRound = bestBits;
       segTokens = optimalTokens(data, cache, segmentedModel(data, segTokens, plan.blocks));
-      const { stream } = singleBlockStream(data, segTokens);
-      if (stream.length < best.stream.length) {
-        best = { stream };
-        bestTokens = segTokens;
-      }
+      const tk = segTokens;
+      consider(singleBlockBits(data, tk), () => singleBlockStream(data, tk).stream, tk);
       plan = planBlocks(data, segTokens);
-      const sp = emitPlanned(segTokens, plan);
-      if (sp !== null && sp.length < best.stream.length) {
-        best = { stream: sp };
-        bestTokens = segTokens;
+      if (plan.blocks.length > 1) {
+        const pl = plan;
+        consider(pl.bits, () => emitPlanned(tk, pl), tk);
       }
-      if (best.stream.length >= beforeRound) break; // a round that buys nothing ends the phase
+      if (bestBits >= beforeRound) break; // a round that buys nothing ends the phase
     }
   }
+  const best: { stream: Uint8Array } | null = bestMake === null ? null : { stream: bestMake() };
   // The level-9 stream is the floor: computed lazily, only when the parse did not beat the level-6
   // screen (in practice the parse always beats it, so the floor costs nothing).
   const fallback = best === null || best.stream.length >= screenSize
@@ -1510,7 +1543,7 @@ function fallbackPng(rgba: Uint8Array, width: number, height: number): Uint8Arra
 
 function strategiesFor(form: Form): FilterStrategy[] {
   if (form.colourType === 3) return [{ kind: 'fixed', f: 0 }, { kind: 'pairs' }];
-  return [
+  const all: FilterStrategy[] = [
     { kind: 'fixed', f: 0 },
     { kind: 'fixed', f: 2 },
     { kind: 'fixed', f: 4 },
@@ -1518,6 +1551,7 @@ function strategiesFor(form: Form): FilterStrategy[] {
     { kind: 'pairs' },
     { kind: 'brute' },
   ];
+  return all;
 }
 
 interface Candidate {
@@ -1548,6 +1582,7 @@ function encodeImage(rgba: Uint8Array, width: number, height: number): Uint8Arra
       // that a screen-level runner-up is always worth exact pricing.
       const rel = cand.approx / candidates[0].approx;
       const cheap = cand.raw.length <= 1_200_000 && rel <= 1.01;
+      if (cand.raw.length > 1_500_000) break;
       if (rel > 1.0025 && !cheap) break;
       if (tried.has(cand.raw)) continue;
     }
